@@ -20,13 +20,15 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_PATH = os.environ.get("SETTINGS_DB", "settings.sqlite3")
 MAX_BYTES = 49 * 1024 * 1024
 ADMIN_FIELDS = {
-    "join": ("کانال عضویت", "شناسهٔ کانال عضویت و لینک دعوت را با فاصله بفرستید. نمونه: @mychannel https://t.me/mychannel"),
-    "publish": ("کانال انتشار", "نام کاربری یا شناسهٔ عددی کانال انتشار را بفرستید. نمونه: @mychannel"),
+    "join": ("کانال عضویت", "شناسهٔ عددی کانال عضویت را بفرستید. نمونه: -1001234567890"),
+    "publish": ("کانال انتشار", "شناسهٔ عددی کانال انتشار را بفرستید. نمونه: -1001234567890"),
 }
-WELCOME = (
-    "لینک عمومی ریلز، ویدیو یا عکس اینستاگرام را بفرستید. "
-    "استفاده رایگان است و رسانه در کانال ربات هم منتشر می‌شود."
-)
+LINK_PROMPT = "لینک عمومی ریلز، ویدیو یا عکس اینستاگرام را بفرستید."
+
+
+async def show_platforms(message):
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("اینستاگرام", callback_data="instagram")]])
+    await message.reply_text("از کدوم برنامه می‌خوای دانلود کنم؟", reply_markup=keyboard)
 
 
 def settings(**updates):
@@ -83,15 +85,7 @@ def download_media(code, directory):
         files.append((path, is_video))
     if not files:
         raise ValueError("No media")
-    return files
-
-
-def chat_reference(value):
-    if re.fullmatch(r"-100[0-9]+", value):
-        return int(value)
-    if re.fullmatch(r"@[A-Za-z0-9_]{5,32}", value):
-        return value
-    raise ValueError("Invalid channel ID")
+    return files, post.caption or ""
 
 
 async def can_download(update, context, config):
@@ -140,7 +134,11 @@ async def buttons(update, context):
         return
     if query.data == "verify":
         if await can_download(update, context, settings()):
-            await update.effective_message.reply_text(WELCOME)
+            await show_platforms(update.effective_message)
+        return
+    if query.data == "instagram":
+        if await can_download(update, context, settings()):
+            await update.effective_message.reply_text(LINK_PROMPT)
         return
     if update.effective_user.id == ADMIN_ID:
         field = query.data.split(":")[1]
@@ -150,17 +148,12 @@ async def buttons(update, context):
 
 async def save_channel(update, context, field):
     message = update.effective_message
-    values = message.text.split()
-    if len(values) != (2 if field == "join" else 1):
+    value = message.text.strip()
+    if not re.fullmatch(r"-100[0-9]{1,16}", value):
         await message.reply_text(ADMIN_FIELDS[field][1])
         return
     try:
-        ref = chat_reference(values[0])
-        if field == "join" and not re.fullmatch(
-            r"https://t\.me/(?:[A-Za-z0-9_]+|\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)", values[1],
-        ):
-            raise ValueError("Invalid invite URL")
-        chat = await context.bot.get_chat(ref)
+        chat = await context.bot.get_chat(int(value))
         member = await context.bot.get_chat_member(chat.id, context.bot.id)
         if chat.type != "channel" or member.status not in {"administrator", "creator"}:
             await message.reply_text("ربات را در کانال موردنظر ادمین کنید و دوباره شناسه را بفرستید.")
@@ -168,15 +161,32 @@ async def save_channel(update, context, field):
         if field == "publish" and member.status == "administrator" and not member.can_post_messages:
             await message.reply_text("مجوز ارسال پیام به کانال را برای ربات فعال کنید.")
             return
-    except (ValueError, TelegramError):
-        await message.reply_text("شناسه یا لینک کانال نامعتبر است یا ربات به کانال دسترسی ندارد.")
+        updates = {field: str(chat.id)}
+        if field == "join":
+            config = settings()
+            if config.get("join") == str(chat.id) and config.get("invite"):
+                updates["invite"] = config["invite"]
+            elif chat.username:
+                updates["invite"] = f"https://t.me/{chat.username}"
+            else:
+                if member.status == "administrator" and not member.can_invite_users:
+                    await message.reply_text("برای کانال خصوصی، مجوز دعوت کاربران را به ربات بدهید.")
+                    return
+                invite = await context.bot.create_chat_invite_link(chat.id, name="Bot membership")
+                updates["invite"] = invite.invite_link
+    except TelegramError:
+        await message.reply_text("شناسهٔ کانال را بررسی کنید و مطمئن شوید ربات به کانال و مجوزهای لازم دسترسی دارد.")
         return
-    updates = {field: str(chat.id)}
-    if field == "join":
-        updates["invite"] = values[1]
     settings(**updates)
     await message.reply_text("تنظیمات ذخیره شد.")
     await show_admin(update, context)
+
+
+async def copy_to_channel(context, channel, sent):
+    try:
+        await context.bot.copy_message(chat_id=channel, from_chat_id=sent.chat_id, message_id=sent.message_id)
+    except TelegramError:
+        LOG.warning("Channel publication failed for channel %s", channel)
 
 
 async def deliver(message, context, code, channel, user_id):
@@ -185,7 +195,7 @@ async def deliver(message, context, code, channel, user_id):
         await message.reply_text("در حال دریافت رسانه…")
         with TemporaryDirectory(prefix="instadownloader-") as directory:
             try:
-                files = await asyncio.to_thread(download_media, code, directory)
+                files, caption = await asyncio.to_thread(download_media, code, directory)
             except OverflowError:
                 await message.reply_text("حداقل یکی از فایل‌ها از سقف حجم ارسال ربات بزرگ‌تر است.")
                 return
@@ -195,27 +205,33 @@ async def deliver(message, context, code, channel, user_id):
                 await message.reply_text("رسانه دریافت نشد. عمومی‌بودن پست را بررسی کنید یا بعداً دوباره امتحان کنید.")
                 return
 
-            publication_failed = False
+            caption_fits = len(caption.encode("utf-16-le")) <= 2048
+            sent_media = False
+            caption_sent = False
             for path, is_video in files:
+                media_caption = caption if caption_fits and not caption_sent else None
                 try:
                     with path.open("rb") as media:
                         if is_video:
-                            sent = await message.reply_video(media, supports_streaming=True, write_timeout=120)
+                            sent = await message.reply_video(media, caption=media_caption, supports_streaming=True, write_timeout=120)
                         elif path.stat().st_size <= 10_000_000:
-                            sent = await message.reply_photo(media, write_timeout=120)
+                            sent = await message.reply_photo(media, caption=media_caption, write_timeout=120)
                         else:
-                            sent = await message.reply_document(media, write_timeout=120)
+                            sent = await message.reply_document(media, caption=media_caption, write_timeout=120)
                 except TelegramError:
                     LOG.warning("Telegram media upload failed")
                     await message.reply_text("ارسال یکی از فایل‌ها به تلگرام ناموفق بود.")
                     continue
-                try:
-                    await context.bot.copy_message(chat_id=channel, from_chat_id=sent.chat_id, message_id=sent.message_id)
-                except TelegramError:
-                    publication_failed = True
-                    LOG.warning("Channel publication failed for channel %s", channel)
-            if publication_failed:
-                await message.reply_text("انتشار حداقل یکی از فایل‌ها در کانال ربات ناموفق بود.")
+                sent_media = True
+                caption_sent = caption_sent or bool(media_caption)
+                await copy_to_channel(context, channel, sent)
+            if sent_media:
+                if caption and not caption_sent:
+                    # Telegram caps media captions at 1024 characters.
+                    for offset in range(0, len(caption), 2000):
+                        sent = await message.reply_text(caption[offset:offset + 2000])
+                        await copy_to_channel(context, channel, sent)
+                await show_platforms(message)
     finally:
         active.discard(user_id)
 
@@ -232,7 +248,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     code = post_code(message.text)
     if not code:
-        await message.reply_text(WELCOME)
+        await message.reply_text(LINK_PROMPT)
         return
     active = context.bot_data.setdefault("active", set())
     if user_id in active or len(active) >= 3:
@@ -265,7 +281,7 @@ async def start(update, context):
         except TelegramError:
             LOG.warning("Could not register the admin command menu")
     if await can_download(update, context, settings()):
-        await update.effective_message.reply_text(WELCOME)
+        await show_platforms(update.effective_message)
 
 
 def main():
@@ -278,7 +294,7 @@ def main():
     private = filters.ChatType.PRIVATE
     app.add_handler(CommandHandler("start", start, filters=private))
     app.add_handler(CommandHandler("admin", show_admin, filters=private))
-    app.add_handler(CallbackQueryHandler(buttons, pattern=r"^(?:verify|edit:(?:join|publish))$"))
+    app.add_handler(CallbackQueryHandler(buttons, pattern=r"^(?:verify|instagram|edit:(?:join|publish))$"))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling(allowed_updates=["message", "callback_query"])
 

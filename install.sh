@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if (( EUID != 0 )); then
-    echo "برای نصب اجرا کنید: sudo bash install.sh" >&2
+    echo "Run this installer with sudo: sudo bash install.sh" >&2
     exit 1
 fi
 
@@ -12,11 +12,11 @@ config_dir=/etc/instadownloader
 config_file="$config_dir/bot.env"
 
 if [[ ! -f "$config_file" ]]; then
-    read -rsp 'توکن ربات از BotFather: ' token
+    read -rsp 'Bot token from BotFather: ' token
     printf '\n'
-    read -rp 'شناسه عددی حساب تلگرام ادمین: ' admin_id
+    read -rp 'Admin Telegram numeric user ID: ' admin_id
     if [[ ! "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ || ! "$admin_id" =~ ^[1-9][0-9]{0,18}$ ]]; then
-        echo 'توکن یا شناسه ادمین نامعتبر است.' >&2
+        echo 'Invalid bot token or admin ID.' >&2
         exit 1
     fi
 fi
